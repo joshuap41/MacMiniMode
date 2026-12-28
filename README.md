@@ -6,21 +6,24 @@
 
 <p align="center">Keep a plugged-in MacBook running with the lid closed. Unplug it and it sleeps like a normal laptop again.</p>
 
-<p align="center">
-  <a href="https://github.com/Pama-Lee/MacMiniMode/releases/latest/download/MacMiniMode.pkg"><img src="docs/download-en.svg" height="48" alt="Download for macOS"></a>
-  &nbsp;
-  <a href="https://github.com/Pama-Lee/MacMiniMode/releases/latest/download/MacMiniMode.pkg"><img src="docs/download-zh.svg" height="48" alt="下载安装包"></a>
-</p>
-
 <p align="center"><b>English</b> · <a href="README.zh-CN.md">简体中文（安装说明）</a></p>
+
+> This is a hardened fork of [Pama-Lee/MacMiniMode](https://github.com/Pama-Lee/MacMiniMode). There is no prebuilt download here. The installer on the upstream releases page does not include the changes in this fork.
 
 ## Install
 
-1. Click **Download for macOS** above to get `MacMiniMode.pkg`.
-2. Double-click it and follow the installer. You will be asked for your Mac password once.
-3. A new icon appears in the menu bar. It is already working, no restart needed.
+You need Apple's Command Line Tools (`xcode-select --install`).
 
-The installer is signed and notarized by Apple, so macOS opens it without warnings. Requires macOS 12 or later, on Apple silicon or Intel.
+```bash
+git clone https://github.com/joshuap41/MacMiniMode.git
+cd MacMiniMode
+scripts/build.sh
+open build/MacMiniMode.pkg
+```
+
+Follow the installer. You will be asked for your Mac password once. A new icon then appears in the menu bar, and it is already working, no restart needed.
+
+Unless you have your own Developer ID certificates, the package you build is not signed or notarized, so it is only meant for the Mac you built it on. The app and the background service only trust each other when they come from the same build, so always install the whole package. Requires macOS 12 or later, on Apple silicon or Intel.
 
 <p align="center">
   <img src="docs/installer-en.png" width="620" alt="Mac mini Mode installer">

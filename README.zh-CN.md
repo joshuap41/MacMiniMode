@@ -6,19 +6,24 @@
 
 <p align="center">让插着电的 MacBook 合上盖子也能一直运行；拔掉电源，它又是一台正常睡眠的笔记本。</p>
 
-<p align="center">
-  <a href="https://github.com/Pama-Lee/MacMiniMode/releases/latest/download/MacMiniMode.pkg"><img src="docs/download-zh.svg" height="48" alt="下载安装包"></a>
-</p>
-
 <p align="center"><a href="README.md">English</a> · <b>简体中文</b></p>
+
+> 这是 [Pama-Lee/MacMiniMode](https://github.com/Pama-Lee/MacMiniMode) 的加固分支，不提供现成的安装包。上游发布页的安装包不包含这里的改动。
 
 ## 安装
 
-1. 点上面的「下载安装包」，会得到一个 `MacMiniMode.pkg`。
-2. 双击打开，一路点「继续」，中途输入一次开机密码。
-3. 装完菜单栏会多出一个图标，这时已经在工作了，不用重启。
+需要先装好 Apple 的命令行工具（`xcode-select --install`）。
 
-安装包已签名并通过 Apple 公证，打开时不会提示「无法验证开发者」。支持 macOS 12 及以上，Apple 芯片和 Intel 均可。
+```bash
+git clone https://github.com/joshuap41/MacMiniMode.git
+cd MacMiniMode
+scripts/build.sh
+open build/MacMiniMode.pkg
+```
+
+按安装器提示一路继续，中途输入一次开机密码。装完菜单栏会多出一个图标，这时已经在工作了，不用重启。
+
+除非你有自己的 Developer ID 证书，否则构建出来的安装包没有签名和公证，只适合在构建它的这台 Mac 上安装。应用和后台服务只信任同一次构建的对方，所以每次都要完整安装。支持 macOS 12 及以上，Apple 芯片和 Intel 均可。
 
 <p align="center">
   <img src="docs/installer-zh.png" width="620" alt="Mac mini 模式安装器">

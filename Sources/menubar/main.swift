@@ -144,11 +144,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
         // 合盖要尽快反应，单独每秒看一次盖子；只读一个系统属性，开销可以忽略。
-        lidTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        // 必须用 .common：默认模式的定时器在菜单打开或弹窗时会停，那时合盖就不会锁屏。
+        let lidTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             let modeOn = rootDomainFlag("SleepDisabled"), lidClosed = rootDomainFlag("AppleClamshellState")
             self?.screenLock.tick(modeOn: modeOn, lidClosed: lidClosed)
             self?.lidScreen.tick(modeOn: modeOn, lidClosed: lidClosed)
         }
+        RunLoop.main.add(lidTimer, forMode: .common)
+        self.lidTimer = lidTimer
         // 上次如果没来得及恢复亮度（比如被强制结束），启动时补上。
         if !rootDomainFlag("AppleClamshellState") { lidScreen.restore() }
         // 安装器升级时会用信号结束这个进程，退出前先把亮度还回去。

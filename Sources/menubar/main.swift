@@ -1,6 +1,6 @@
 // macmini-menubar — 菜单栏图标，显示 Mac mini 模式当前状态，并可手动切换模式（不需要 root）。
-// 检查更新的逻辑在 Updater.swift，体检窗口在 Health.swift，合盖熄屏在 LidScreen.swift。
-// 切换通过 Darwin 通知发给 macmini-moded，由它去改系统设置。
+// 检查更新的逻辑在 Updater.swift，体检窗口在 Health.swift，合盖熄屏在 LidScreen.swift，合盖锁屏在 ScreenLock.swift。
+// 切换通过 XPC 发给 macmini-moded，由它去改系统设置。
 
 import AppKit
 import IOKit
@@ -68,6 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let updater = Updater()
     let health = HealthWindowController()
     let lidScreen = LidScreen()
+    let screenLock = ScreenLock()
     let lidScreenItem = NSMenuItem(title: L("合盖时熄灭屏幕", "Turn Off Screen When Lid Is Closed"), action: #selector(toggleLidScreen), keyEquivalent: "")
     let installItem = NSMenuItem(title: "", action: #selector(installUpdate), keyEquivalent: "")
     let autoCheckItem = NSMenuItem(title: L("自动检查更新", "Check for Updates Automatically"), action: #selector(toggleAutoCheck), keyEquivalent: "")
@@ -79,7 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // 活动监视器、脚本）一律不改模式：把后台服务永久切到关闭必须是明确的用户操作。
     private var userRequestedQuit = false
     @MainActor private lazy var quitController = QuitController(
-        requestStop: { notify_post("\(notifyPrefix).set-off") },
+        requestStop: { Control.setMode("off") { _ in } },
         hasStopped: { QuitPolicy.isStopped(prefix: notifyPrefix) })
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -99,8 +100,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(item)
         }
         lidScreenItem.target = self
-        lidScreenItem.toolTip = L("只关背光，不锁屏。万一开盖后屏幕还是黑的，按键盘上的亮度增加键（F2）即可。",
-                                  "Only the backlight is switched off; the Mac does not lock. If the screen is still dark after opening the lid, press the brightness-up key (F2).")
+        lidScreenItem.toolTip = L("只控制背光；不管是否勾选，合盖都会锁屏。万一开盖后屏幕还是黑的，按键盘上的亮度增加键（F2）即可。",
+                                  "This only controls the backlight; closing the lid locks the Mac either way. If the screen is still dark after opening the lid, press the brightness-up key (F2).")
         menu.addItem(lidScreenItem)
         menu.addItem(.separator())
         let healthItem = NSMenuItem(title: L("体检…", "Health Check…"), action: #selector(openHealth), keyEquivalent: "")
@@ -144,7 +145,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
         // 合盖要尽快反应，单独每秒看一次盖子；只读一个系统属性，开销可以忽略。
         lidTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            self?.lidScreen.tick(modeOn: rootDomainFlag("SleepDisabled"), lidClosed: rootDomainFlag("AppleClamshellState"))
+            let modeOn = rootDomainFlag("SleepDisabled"), lidClosed = rootDomainFlag("AppleClamshellState")
+            self?.screenLock.tick(modeOn: modeOn, lidClosed: lidClosed)
+            self?.lidScreen.tick(modeOn: modeOn, lidClosed: lidClosed)
         }
         // 上次如果没来得及恢复亮度（比如被强制结束），启动时补上。
         if !rootDomainFlag("AppleClamshellState") { lidScreen.restore() }
@@ -243,7 +246,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func selectMode(_ sender: NSMenuItem) {
-        notify_post("\(notifyPrefix).set-\(modes[sender.tag].name)")
+        Control.setMode(modes[sender.tag].name) { [weak self] ok in
+            self?.refreshSoon()
+            guard !ok else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L("切换模式失败", "Could Not Switch Mode")
+            alert.informativeText = L(
+                "后台服务没有接受这个请求。如果刚更新过，请重新安装一次，让应用和后台服务的版本一致。",
+                "The background service did not accept the request. If you just updated, reinstall so the app and the service come from the same build.")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
     }
 
     @objc func quitAndAllowSleep() {

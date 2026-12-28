@@ -20,8 +20,11 @@ rm -f /Library/LaunchAgents/com.macminimode.menubar.plist \
       /Library/PrivilegedHelperTools/macmini-moded \
       /var/db/macmini-mode \
       /var/log/macmini-mode.log /var/log/macmini-mode.log.1
-# 只删我们自己建的那个软链接。
-[ -L /usr/local/bin/macminimode ] && rm -f /usr/local/bin/macminimode
+# 只删我们自己建的那个软链接：必须正好指向我们的应用。
+CLI=/usr/local/bin/macminimode
+if [ "$(readlink "$CLI")" = /Applications/MacMiniMode.app/Contents/Resources/macminimode ]; then
+    rm -f "$CLI"
+fi
 rm -rf /Applications/MacMiniMode.app
 pkgutil --forget com.macminimode.pkg >/dev/null 2>&1
 

@@ -8,6 +8,11 @@
     <array>
         <string>/Library/PrivilegedHelperTools/macmini-moded</string>
     </array>
+    <key>MachServices</key>
+    <dict>
+        <key>com.macminimode.daemon.control</key>
+        <true/>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>

@@ -1,13 +1,16 @@
 // macmini-moded — 插电时禁止睡眠（合盖也继续跑），拔电时恢复正常睡眠。
 // 以 root 身份作为 LaunchDaemon 运行；--dry-run 只打印不执行。
 // 测试用参数（仅 --dry-run 下生效）：--simulate-power=ac|battery、--simulate-battery=<百分比>；--log-file=<路径> 把日志写到指定文件。
-// 菜单栏通过 Darwin 通知切换模式：<prefix>.set-auto / set-on / set-off，当前模式发布在 <prefix>.state。
+// 切换模式走 XPC（ControlListener.swift），只接受 root 和我们自己的菜单栏应用；当前模式用 Darwin 通知发布在 <prefix>.state。
+// --dry-run 不经过 launchd、没有 XPC 服务，改用通知切换：com.macminimode.dryrun.set-auto / set-on / set-off。
+// --set-mode=auto|on|off：命令行切换用，向正在运行的服务发请求后退出，需要 root。
 
 import Foundation
 import IOKit
 import IOKit.ps
 import IOKit.pwr_mgt
 import notify
+import XPC
 
 let dryRun = CommandLine.arguments.contains("--dry-run")
 let notifyPrefix = dryRun ? "com.macminimode.dryrun" : "com.macminimode"
@@ -46,6 +49,16 @@ enum Mode: UInt64, CaseIterable {
     }
 }
 
+if let requested = argValue("--set-mode") {
+    guard geteuid() == 0 else {
+        fputs(L("需要 root 权限", "This needs root") + "\n", stderr)
+        exit(1)
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { exit(1) }
+    Control.setMode(requested) { exit($0 ? 0 : 1) }
+    dispatchMain()
+}
+
 enum State {
     nonisolated(unsafe) static var mode = Mode.auto
     nonisolated(unsafe) static var applied: Bool?
@@ -56,6 +69,8 @@ enum State {
     nonisolated(unsafe) static var burst = 0
     nonisolated(unsafe) static var overridesToken: Int32 = 0
     nonisolated(unsafe) static var lowBattery = false
+    // 锁屏由菜单栏应用负责；等一轮还没锁上（比如它没在运行）才由这里兜底。
+    nonisolated(unsafe) static var lidLock = LidLock(steps: [.none, .sleepDisplay])
 }
 
 func log(_ message: String) {
@@ -235,6 +250,29 @@ func sync() {
     }
 }
 
+/// 控制台上有人登录着、并且没有锁屏。没人登录时停在登录窗口，不需要锁。
+func consoleUnlocked() -> Bool {
+    let root = IORegistryGetRootEntry(kIOMainPortDefault)
+    guard root != 0 else { return false }
+    defer { IOObjectRelease(root) }
+    let users = IORegistryEntryCreateCFProperty(root, "IOConsoleUsers" as CFString, kCFAllocatorDefault, 0)?
+        .takeRetainedValue() as? [[String: Any]] ?? []
+    return users.contains {
+        $0["kCGSSessionOnConsoleKey"] as? Bool == true
+            && $0["kCGSessionLoginDoneKey"] as? Bool == true
+            && $0["CGSSessionScreenIsLocked"] as? Bool != true
+    }
+}
+
+func lockIfLidClosed() {
+    let lidClosed = rootDomainFlag("AppleClamshellState")
+    let action = State.lidLock.tick(lidClosed: lidClosed, modeOn: State.applied == true,
+                                    locked: lidClosed && !consoleUnlocked())
+    guard action == .sleepDisplay else { return }
+    log(L("已合盖但屏幕没有锁定 → 让显示器睡眠以触发锁屏", "Lid closed but the screen is not locked → sleeping the display to lock it"))
+    pmset(["displaysleepnow"])
+}
+
 func publishMode() {
     notify_set_state(State.stateToken, State.mode.rawValue)
     notify_post("\(notifyPrefix).state")
@@ -289,11 +327,26 @@ notify_register_check("\(notifyPrefix).state", &State.stateToken)
 // 菜单栏的体检窗口从这里读「被其他程序改动了多少次」。
 notify_register_check("\(notifyPrefix).overrides", &State.overridesToken)
 notify_set_state(State.overridesToken, 0)
+// 正式运行时绝不监听切换通知：Darwin 通知不带发送者身份，任何本机程序都能发。
 var commandTokens: [Int32] = []
-for mode in Mode.allCases {
-    var token: Int32 = 0
-    notify_register_dispatch("\(notifyPrefix).set-\(mode.name)", &token, .main) { _ in setMode(mode) }
-    commandTokens.append(token)
+var controlListener: ControlListener?
+if dryRun {
+    for mode in Mode.allCases {
+        var token: Int32 = 0
+        notify_register_dispatch("\(notifyPrefix).set-\(mode.name)", &token, .main) { _ in setMode(mode) }
+        commandTokens.append(token)
+    }
+} else {
+    controlListener = ControlListener(
+        listener: xpc_connection_create_mach_service(
+            Control.service, .main, UInt64(XPC_CONNECTION_MACH_SERVICE_LISTENER)),
+        requirement: clientRequirement
+    ) { name in
+        guard let mode = Mode.allCases.first(where: { $0.name == name }) else { return false }
+        setMode(mode)
+        return true
+    }
+    controlListener?.start()
 }
 
 // 别的程序改电源设置时会顺带清掉 disablesleep（实测有机器每 10 分钟被清一次）。
@@ -308,7 +361,10 @@ notify_register_dispatch("com.apple.system.powermanagement.prefschange", &prefsT
 // 兜底：万一漏掉通知（比如睡眠期间拔电），每 5 秒对一次账。只读一个系统属性，开销可以忽略。
 let timer = DispatchSource.makeTimerSource(queue: .main)
 timer.schedule(deadline: .now() + 5, repeating: 5)
-timer.setEventHandler { sync() }
+timer.setEventHandler {
+    sync()
+    lockIfLidClosed()
+}
 timer.resume()
 
 // 只记录，不据此自动睡眠：过热保护交给系统自己，这里留痕方便事后排查。

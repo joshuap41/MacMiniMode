@@ -1,15 +1,15 @@
 #!/bin/sh
 # Mac mini 模式命令行 / Mac mini Mode command line
 #   macminimode            查看状态 / show status
-#   macminimode auto|on|off  切换模式 / switch mode
+#   macminimode auto|on|off  切换模式，需要管理员密码 / switch mode, asks for an admin password
 #   macminimode log [N]    最近 N 行日志 / last N log lines
 #   macminimode check      体检并输出诊断信息 / health check and diagnostics
 #   macminimode screen-on  开盖后屏幕仍是黑的时，把背光打开 / turn the backlight back on
-# 快捷指令里用「运行 Shell 脚本」调用即可。In Shortcuts, call it from "Run Shell Script".
 
 PREFIX=${MACMINIMODE_PREFIX:-com.macminimode}
 APP=/Applications/MacMiniMode.app
 LOG=/var/log/macmini-mode.log
+DAEMON=/Library/PrivilegedHelperTools/macmini-moded
 
 status() {
     mode=$(/usr/bin/notifyutil -g "$PREFIX.state" 2>/dev/null | awk '{print $2}')
@@ -37,7 +37,11 @@ case "${1:-status}" in
             echo "后台服务未运行，无法切换 / The background service is not running" >&2
             exit 1
         fi
-        /usr/bin/notifyutil -p "$PREFIX.set-$1"
+        # 只对 root 所有的服务程序用 sudo，不对这个脚本本身用。
+        if ! /usr/bin/sudo "$DAEMON" "--set-mode=$1"; then
+            echo "切换失败 / Could not switch mode" >&2
+            exit 1
+        fi
         sleep 1
         status
         ;;

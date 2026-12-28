@@ -1,4 +1,5 @@
-// 检查更新：每天向 GitHub 的发布页查一次最新版本，有新版就下载、校验签名，然后提示安装。
+// 检查更新：向 GitHub 的发布页查最新版本，有新版就下载、校验签名，然后提示安装。
+// 这个分支默认不自动检查：发布页是上游的，装上去会盖掉这里的加固。需要时在菜单里手动检查或打开自动检查。
 // 安装本身交给系统安装器，这里不碰管理员权限。
 
 import AppKit
@@ -19,7 +20,7 @@ final class Updater {
     private var timer: Timer?
 
     var autoCheck: Bool {
-        get { UserDefaults.standard.object(forKey: Self.autoCheckKey) as? Bool ?? true }
+        get { UserDefaults.standard.object(forKey: Self.autoCheckKey) as? Bool ?? false }
         set { UserDefaults.standard.set(newValue, forKey: Self.autoCheckKey) }
     }
 
@@ -144,7 +145,28 @@ final class Updater {
         alert.addButton(withTitle: L("稍后", "Later"))
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn {
-            NSWorkspace.shared.open(pkg)
+            verifyAndOpen(version, pkg)
+        }
+    }
+
+    /// 下载时校验过，但提示可能挂了很久，文件又在用户可写的缓存目录里，所以打开前再校验一次。
+    private func verifyAndOpen(_ version: String, _ pkg: URL) {
+        guard !busy else { return }
+        busy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let trusted = Self.isTrusted(pkg)
+            if !trusted { try? FileManager.default.removeItem(at: pkg) }
+            DispatchQueue.main.async {
+                if trusted {
+                    self.busy = false
+                    NSWorkspace.shared.open(pkg)
+                    return
+                }
+                NSLog("[update] %@ failed verification before opening", version)
+                self.ready = nil
+                self.onChange()
+                self.finish(true, failure: L("新版本 \(version) 的安装包未通过签名校验，已删除。", "The installer for version \(version) failed signature verification and was deleted."))
+            }
         }
     }
 

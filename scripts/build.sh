@@ -27,7 +27,7 @@ compile() {
     local source=$1 output=$2 name
     name=$(basename "$output")
     for arch in arm64 x86_64; do
-        swiftc -O -target "$arch-apple-macos$MIN_OS" "$source"/*.swift -o "$BUILD/obj/$name-$arch"
+        swiftc -O -target "$arch-apple-macos$MIN_OS" "$source"/*.swift Sources/shared/*.swift "${@:3}" -o "$BUILD/obj/$name-$arch"
     done
     lipo -create "$BUILD/obj/$name-arm64" "$BUILD/obj/$name-x86_64" -output "$output"
 }
@@ -37,7 +37,6 @@ rm -rf "$BUILD"
 mkdir -p "$BUILD/obj" "$APP/Contents/MacOS" "$APP/Contents/Resources" \
     "$(dirname "$DAEMON")" "$ROOT/Library/LaunchDaemons" "$ROOT/Library/LaunchAgents"
 
-compile Sources/daemon "$DAEMON"
 compile Sources/menubar "$APP/Contents/MacOS/MacMiniMode"
 
 sed "s/@VERSION@/$VERSION/g" Resources/Info.plist > "$APP/Contents/Info.plist"
@@ -52,15 +51,28 @@ if [ -n "$APP_IDENTITY" ]; then
     SIGN=(codesign --force --options runtime --timestamp --sign "$APP_IDENTITY")
 else
     echo "    未找到 Developer ID Application 证书，使用 ad-hoc 签名"
-    SIGN=(codesign --force --sign -)
+    SIGN=(codesign --force --options runtime --sign -)
 fi
-"${SIGN[@]}" --identifier com.macminimode.daemon "$DAEMON"
 "${SIGN[@]}" "$APP"
+
+# 后台服务只接受这个应用的切换请求，所以应用要先签好名，再把它的签名要求编译进服务。
+# 有 Developer ID 时要求是「标识符 + 团队」；ad-hoc 签名时是这次构建的 cdhash，别的构建都不认。
+REQUIREMENT=$(codesign -d -r- "$APP" 2>/dev/null | sed -n 's/^\(# \)\{0,1\}designated => //p')
+if [ -z "$REQUIREMENT" ]; then
+    echo "    读不到应用的签名要求，停止构建" >&2
+    exit 1
+fi
+echo "    $REQUIREMENT"
+printf 'let clientRequirement = #"%s"#\n' "$REQUIREMENT" > "$BUILD/obj/ClientRequirement.swift"
+compile Sources/daemon "$DAEMON" "$BUILD/obj/ClientRequirement.swift"
+"${SIGN[@]}" --identifier com.macminimode.daemon "$DAEMON"
 
 echo "==> 打包"
 # 不关掉 relocatable 的话，安装器会把应用装到它在磁盘上找到的同名副本那里。
 pkgbuild --analyze --root "$ROOT" "$BUILD/component.plist" >/dev/null
-/usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$BUILD/component.plist"
+# 新版 macOS 的 pkgbuild 不再写出这个键，没有时就加上。
+/usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$BUILD/component.plist" 2>/dev/null ||
+    /usr/libexec/PlistBuddy -c "Add :0:BundleIsRelocatable bool false" "$BUILD/component.plist"
 pkgbuild --root "$ROOT" \
     --component-plist "$BUILD/component.plist" \
     --scripts Installer/scripts \

@@ -34,14 +34,16 @@ Mac mini Mode turns a MacBook into an always-on home server or headless Mac. It 
 - **Off when unplugged**: normal sleep returns on battery. If the lid is already closed, the Mac sleeps right away.
 - **Menu bar control**: switch between Automatic, Always On and Always Off, and see the current state at a glance.
 - **Quit and Allow Sleep**: choosing Quit switches to Always Off and waits until sleep is allowed. The setting stays off after reconnecting power or restarting; choose Automatic or Always On to enable it again. Logging out, restarting or shutting down macOS preserves the selected mode. Other power settings are unchanged.
-- **Screen off with the lid closed**: the built-in display's backlight turns off when you close the lid and returns to its previous brightness when you open it. Only the backlight changes, so the Mac does not lock and remote desktop or running apps are not interrupted. It never touches an external display. Can be switched off in the menu.
+- **Screen off with the lid closed**: the built-in display's backlight turns off when you close the lid and returns to its previous brightness when you open it. Remote desktop and running apps are not interrupted. It never touches an external display. Can be switched off in the menu.
+- **Locks when the lid closes**: while the mode is on, closing the lid locks the screen, even with an external display connected. It locks once per closing, so unlocking over Screen Sharing keeps working.
+- **Only the app can switch modes**: the background service accepts mode changes from the menu bar app it was built with, or from root. Other local programs are refused.
 - **Health Check**: one click checks whether Remote Login, Screen Sharing, the battery and power settings are ready, and copies diagnostics for bug reports.
 - **Low-battery protection**: in Always On on battery, sleep is allowed again at 10% so the Mac never runs itself flat.
-- **Command line**: `macminimode status` and `macminimode on|off|auto`, also usable from Shortcuts with Run Shell Script.
+- **Command line**: `macminimode status`, and `macminimode on|off|auto`, which asks for an admin password.
 
 ## Updates
 
-Once a day the app asks GitHub whether a newer version exists. If so it downloads the installer, verifies its signature, and asks before installing; Install opens the system installer. To turn this off, uncheck **Check for Updates Automatically** in the menu and use **Check for Updates…** when you want.
+This fork does not check for updates on its own, because releases come from the upstream project and would replace the hardening here. **Check for Updates Automatically** in the menu turns daily checks on. An update is only offered if it is notarized and signed by the same team as the running app, and it is verified again right before it opens, so a build you made without a Developer ID certificate never installs one. To update such a build, review the upstream changes, merge them and run `scripts/build.sh` again.
 
 ## Troubleshooting
 

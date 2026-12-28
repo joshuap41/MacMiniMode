@@ -6,7 +6,8 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: macos-latest
+    # macos-latest（Apple 芯片）经常排不到机器，Intel 的更容易排到；构建出来的本来就是通用二进制。
+    runs-on: macos-26-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7

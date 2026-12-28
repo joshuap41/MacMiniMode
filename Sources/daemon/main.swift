@@ -1,6 +1,11 @@
 // macmini-moded — 插电时禁止睡眠（合盖也继续跑），拔电时恢复正常睡眠。
 // 以 root 身份作为 LaunchDaemon 运行；--dry-run 只打印不执行。
-// 测试用参数（仅 --dry-run 下生效）：--simulate-power=ac|battery、--simulate-battery=<百分比>；--log-file=<路径> 把日志写到指定文件。
+// 测试用参数（仅 --dry-run 下生效，正式运行时一律忽略）：
+//   --simulate-power=ac|battery、--simulate-battery=<百分比>、--simulate-thermal=nominal|fair|serious|critical、
+//   --simulate-lid=open|closed|docked（docked：合盖但接着外接显示器）、--simulate-locked=yes|no
+//   --simulate-file=<路径>：每次对账时重读，每行一个「power=battery」这样的设置，优先于上面的参数，用来模拟状态变化
+//   --tick=<秒>、--heat-grace=<秒>：缩短对账间隔和过热等待，让测试跑得快
+// --log-file=<路径> 把日志写到指定文件。
 // 切换模式走 XPC（ControlListener.swift），只接受 root 和我们自己的菜单栏应用；当前模式用 Darwin 通知发布在 <prefix>.state。
 // --dry-run 不经过 launchd、没有 XPC 服务，改用通知切换：com.macminimode.dryrun.set-auto / set-on / set-off。
 // --set-mode=auto|on|off：命令行切换用，向正在运行的服务发请求后退出，需要 root。
@@ -22,8 +27,20 @@ func argValue(_ name: String) -> String? {
 }
 let logFile = argValue("--log-file") ?? "/var/log/macmini-mode.log"
 let logToFile = !dryRun || argValue("--log-file") != nil
-let simulatedPower = dryRun ? argValue("--simulate-power") : nil
-let simulatedBattery = dryRun ? argValue("--simulate-battery").flatMap { Int($0) } : nil
+/// 模拟的状态；不是 --dry-run 或没有设置时为 nil，用真实状态。
+func simulated(_ key: String) -> String? {
+    guard dryRun else { return nil }
+    if let path = argValue("--simulate-file"), let text = try? String(contentsOfFile: path, encoding: .utf8),
+       let line = text.split(separator: "\n").last(where: { $0.hasPrefix(key + "=") }) {
+        return String(line.dropFirst(key.count + 1))
+    }
+    return argValue("--simulate-" + key)
+}
+func testInterval(_ name: String) -> TimeInterval? {
+    dryRun ? argValue(name).flatMap { TimeInterval($0) }.flatMap { $0 > 0 ? $0 : nil } : nil
+}
+let tick = testInterval("--tick") ?? 5
+let heatGrace = testInterval("--heat-grace") ?? HeatCutoff.standardGrace
 
 // 界面和日志跟随系统首选语言：中文环境用中文，其余用英文。
 let isChinese = Locale.preferredLanguages.first?.hasPrefix("zh") ?? false
@@ -68,7 +85,10 @@ enum State {
     nonisolated(unsafe) static var burstStart = Date.distantPast
     nonisolated(unsafe) static var burst = 0
     nonisolated(unsafe) static var overridesToken: Int32 = 0
-    nonisolated(unsafe) static var lowBattery = false
+    nonisolated(unsafe) static var battery = BatteryCutoff()
+    nonisolated(unsafe) static var heat = HeatCutoff(grace: heatGrace)
+    nonisolated(unsafe) static var safeguardToken: Int32 = 0
+    nonisolated(unsafe) static var safeguard = Safeguard.none
     // 锁屏由菜单栏应用负责；等一轮还没锁上（比如它没在运行）才由这里兜底。
     nonisolated(unsafe) static var lidLock = LidLock(steps: [.none, .sleepDisplay])
 }
@@ -91,14 +111,14 @@ func log(_ message: String) {
 }
 
 func onACPower() -> Bool {
-    if let simulatedPower { return simulatedPower == "ac" }
+    if let power = simulated("power") { return power == "ac" }
     let info = IOPSCopyPowerSourcesInfo().takeRetainedValue()
     let type = IOPSGetProvidingPowerSourceType(info).takeUnretainedValue() as String
     return type == kIOPSACPowerValue
 }
 
 func batteryPercent() -> Int? {
-    if let simulatedBattery { return simulatedBattery }
+    if let percent = simulated("battery") { return Int(percent) }
     let info = IOPSCopyPowerSourcesInfo().takeRetainedValue()
     for source in IOPSCopyPowerSourcesList(info).takeRetainedValue() as [CFTypeRef] {
         guard let desc = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
@@ -116,6 +136,21 @@ func rootDomainFlag(_ key: String) -> Bool {
     let value = IORegistryEntryCreateCFProperty(root, key as CFString, kCFAllocatorDefault, 0)?
         .takeRetainedValue()
     return (value as? Bool) ?? false
+}
+
+func lidClosed() -> Bool {
+    simulated("lid").map { $0 != "open" } ?? rootDomainFlag("AppleClamshellState")
+}
+
+/// 内核自己的判断：插着电并接着外接显示器时，合盖不会睡眠。
+func lidCausesSleep() -> Bool {
+    simulated("lid").map { $0 != "docked" } ?? rootDomainFlag("AppleClamshellCausesSleep")
+}
+
+func thermalState() -> ProcessInfo.ThermalState {
+    let levels: [String: ProcessInfo.ThermalState] = [
+        "nominal": .nominal, "fair": .fair, "serious": .serious, "critical": .critical]
+    return simulated("thermal").flatMap { levels[$0] } ?? ProcessInfo.processInfo.thermalState
 }
 
 @discardableResult
@@ -141,36 +176,70 @@ func pmset(_ args: [String]) -> Bool {
     return true
 }
 
-// 「始终开启」时用电池硬撑，电量降到 10% 就放行睡眠，免得直接断电。回到 15% 以上或接上电源后恢复。
-func updateLowBattery() {
-    let was = State.lowBattery
-    if State.mode == .on, !onACPower(), let percent = batteryPercent() {
-        if percent <= 10 {
-            State.lowBattery = true
-        } else if percent >= 15 {
-            State.lowBattery = false
-        }
-    } else {
-        State.lowBattery = false
+/// 只看模式和供电，不考虑电量和温度。
+func modeWantsAwake() -> Bool {
+    switch State.mode {
+    case .auto: return onACPower()
+    case .on: return true
+    case .off: return false
     }
-    // 是切换模式导致的解除就不用记了，模式切换本身已经有一行日志。
-    guard State.lowBattery != was, State.mode == .on else { return }
-    log(State.lowBattery
-        ? L("电量降到 10%，暂时放行睡眠，免得直接断电", "Battery at 10%: allowing sleep for now to avoid a hard power-off")
-        : L("电量或供电已恢复，低电量保护解除", "Battery or power is back: low-battery protection lifted"))
 }
 
 func wantsMacMiniMode() -> Bool {
-    switch State.mode {
-    case .auto: return onACPower()
-    case .on: return !State.lowBattery
-    case .off: return false
+    modeWantsAwake() && !State.battery.active && State.heat.level != .cutoff
+}
+
+// 「始终开启」时用电池硬撑，电量低了就放行睡眠，免得直接断电。
+func updateBattery() {
+    let was = State.battery.active
+    State.battery.update(applies: State.mode == .on && !onACPower(), percent: batteryPercent())
+    // 是切换模式导致的解除就不用记了，模式切换本身已经有一行日志。
+    guard State.battery.active != was, State.mode == .on else { return }
+    log(State.battery.active
+        ? L("电量降到 \(BatteryCutoff.limit)% 或以下，停止防睡眠", "Battery at or below \(BatteryCutoff.limit)%: no longer keeping the Mac awake")
+        : L("电量或供电已恢复，低电量保护解除", "Battery or power is back: low-battery protection lifted"))
+}
+
+// 过热时先提醒，一直不降就放行睡眠。只在本服务让机器醒着时才管，其余时候交给系统。
+func updateHeat() {
+    let was = State.heat.level
+    State.heat.update(applies: modeWantsAwake() && !State.battery.active,
+                      thermal: thermalState(),
+                      lidHoldsSleep: lidClosed() && lidCausesSleep(),
+                      now: ProcessInfo.processInfo.systemUptime)
+    guard State.heat.level != was else { return }
+    switch State.heat.level {
+    case .hot:
+        log(L("机器温度偏高，\(Int(heatGrace)) 秒内不降就停止防睡眠",
+              "The Mac is running hot: sleep will be allowed if it stays hot for \(Int(heatGrace)) seconds"))
+    case .cutoff:
+        log(L("机器过热，停止防睡眠", "The Mac is too hot: no longer keeping it awake"))
+    case .normal:
+        log(L("过热保护解除", "Heat protection lifted"))
     }
+}
+
+func publishSafeguard() {
+    let now: Safeguard
+    if State.battery.active {
+        now = .batteryCutoff
+    } else {
+        switch State.heat.level {
+        case .normal: now = .none
+        case .hot: now = .hot
+        case .cutoff: now = .heatCutoff
+        }
+    }
+    guard now != State.safeguard else { return }
+    State.safeguard = now
+    notify_set_state(State.safeguardToken, now.rawValue)
+    notify_post("\(notifyPrefix).safeguard")
 }
 
 // 第二道保险。disablesleep 管的是合盖睡眠，但别的程序改电源设置时会把它清掉；
 // 这个断言管空闲睡眠，在 disablesleep 被清掉到我们补回去之间，机器不会因为没人操作而睡着。
 func holdAssertion(_ on: Bool) {
+    guard !dryRun else { return }
     if on, State.assertion == 0 {
         var id: IOPMAssertionID = 0
         let result = IOPMAssertionCreateWithName(
@@ -192,7 +261,9 @@ func holdAssertion(_ on: Bool) {
 }
 
 func sync() {
-    updateLowBattery()
+    updateBattery()
+    updateHeat()
+    publishSafeguard()
     let want = wantsMacMiniMode()
     holdAssertion(want)
     // 以系统里的真实值为准，别的工具或手动 pmset 改掉了也要纠正回来。
@@ -225,10 +296,12 @@ func sync() {
         return
     }
     let reason: String
-    if State.mode == .auto {
-        reason = want ? L("接入电源", "On AC power") : L("使用电池", "On battery")
-    } else if State.mode == .on, State.lowBattery {
+    if State.battery.active {
         reason = L("电量不足", "Battery low")
+    } else if State.heat.level == .cutoff {
+        reason = L("机器过热", "Too hot")
+    } else if State.mode == .auto {
+        reason = want ? L("接入电源", "On AC power") : L("使用电池", "On battery")
     } else {
         reason = State.mode.label
     }
@@ -242,8 +315,7 @@ func sync() {
     if !want {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
             guard !wantsMacMiniMode(),
-                  rootDomainFlag("AppleClamshellState"),
-                  rootDomainFlag("AppleClamshellCausesSleep") else { return }
+                  lidClosed(), lidCausesSleep() else { return }
             log(L("已合盖且允许睡眠 → 立即睡眠", "Lid closed and sleep allowed → sleeping now"))
             pmset(["sleepnow"])
         }
@@ -252,6 +324,7 @@ func sync() {
 
 /// 控制台上有人登录着、并且没有锁屏。没人登录时停在登录窗口，不需要锁。
 func consoleUnlocked() -> Bool {
+    if let locked = simulated("locked") { return locked == "no" }
     let root = IORegistryGetRootEntry(kIOMainPortDefault)
     guard root != 0 else { return false }
     defer { IOObjectRelease(root) }
@@ -265,7 +338,7 @@ func consoleUnlocked() -> Bool {
 }
 
 func lockIfLidClosed() {
-    let lidClosed = rootDomainFlag("AppleClamshellState")
+    let lidClosed = lidClosed()
     let action = State.lidLock.tick(lidClosed: lidClosed, modeOn: State.applied == true,
                                     locked: lidClosed && !consoleUnlocked())
     guard action == .sleepDisplay else { return }
@@ -327,6 +400,8 @@ notify_register_check("\(notifyPrefix).state", &State.stateToken)
 // 菜单栏的体检窗口从这里读「被其他程序改动了多少次」。
 notify_register_check("\(notifyPrefix).overrides", &State.overridesToken)
 notify_set_state(State.overridesToken, 0)
+notify_register_check("\(notifyPrefix).safeguard", &State.safeguardToken)
+notify_set_state(State.safeguardToken, Safeguard.none.rawValue)
 // 正式运行时绝不监听切换通知：Darwin 通知不带发送者身份，任何本机程序都能发。
 var commandTokens: [Int32] = []
 var controlListener: ControlListener?
@@ -360,26 +435,18 @@ notify_register_dispatch("com.apple.system.powermanagement.prefschange", &prefsT
 
 // 兜底：万一漏掉通知（比如睡眠期间拔电），每 5 秒对一次账。只读一个系统属性，开销可以忽略。
 let timer = DispatchSource.makeTimerSource(queue: .main)
-timer.schedule(deadline: .now() + 5, repeating: 5)
+timer.schedule(deadline: .now() + tick, repeating: tick)
 timer.setEventHandler {
     sync()
     lockIfLidClosed()
 }
 timer.resume()
 
-// 只记录，不据此自动睡眠：过热保护交给系统自己，这里留痕方便事后排查。
-var thermalWasHigh = false
+// 热状态变化时立即对一次账，持续时间靠上面的定时器来数。
+// 必须先读一次 thermalState，系统才会发这个通知。
+_ = ProcessInfo.processInfo.thermalState
 NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { _ in
-    let state = ProcessInfo.processInfo.thermalState
-    let high = state == .serious || state == .critical
-    if high {
-        log(state == .critical
-            ? L("机器温度过高（危险级别）", "Thermal state: critical")
-            : L("机器温度偏高", "Thermal state: serious"))
-    } else if thermalWasHigh {
-        log(L("机器温度恢复正常", "Thermal state back to normal"))
-    }
-    thermalWasHigh = high
+    sync()
 }
 
 log(L("macmini-moded 启动", "macmini-moded started") + (dryRun ? " (dry-run)" : "")

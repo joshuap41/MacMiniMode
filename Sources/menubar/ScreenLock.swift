@@ -15,6 +15,13 @@ final class ScreenLock {
         lockScreen = handle.flatMap { dlsym($0, "SACLockScreenImmediate") }.map { unsafeBitCast($0, to: LockScreen.self) }
     }
 
+    /// 每秒看一次盖子。必须用 .common：默认模式的定时器在菜单打开或弹窗时会停，那时合盖就不会锁屏。
+    static func everySecond(_ block: @escaping () -> Void) -> Timer {
+        let timer = Timer(timeInterval: 1, repeats: true) { _ in block() }
+        RunLoop.main.add(timer, forMode: .common)
+        return timer
+    }
+
     static func isLocked() -> Bool {
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
         return session?["CGSSessionScreenIsLocked"] as? Bool ?? false

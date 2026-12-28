@@ -1,5 +1,6 @@
 // macmini-menubar — 菜单栏图标，显示 Mac mini 模式当前状态，并可手动切换模式（不需要 root）。
-// 检查更新的逻辑在 Updater.swift，体检窗口在 Health.swift，合盖熄屏在 LidScreen.swift，合盖锁屏在 ScreenLock.swift。
+// 检查更新的逻辑在 Updater.swift，体检窗口在 Health.swift，合盖熄屏在 LidScreen.swift，合盖锁屏在 ScreenLock.swift，
+// 低电量和过热提醒在 SafeguardAlert.swift。
 // 切换通过 XPC 发给 macmini-moded，由它去改系统设置。
 
 import AppKit
@@ -63,6 +64,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let modeItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     let powerItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    let safeguardItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    let safeguardAlert = SafeguardAlert()
     let daemonItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     var switchItems: [NSMenuItem] = []
     let updater = Updater()
@@ -73,6 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let installItem = NSMenuItem(title: "", action: #selector(installUpdate), keyEquivalent: "")
     let autoCheckItem = NSMenuItem(title: L("自动检查更新", "Check for Updates Automatically"), action: #selector(toggleAutoCheck), keyEquivalent: "")
     var stateToken: Int32 = 0
+    var safeguardToken: Int32 = 0
     var timer: Timer?
     var lidTimer: Timer?
     let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
@@ -87,7 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         menu.autoenablesItems = false
-        for item in [modeItem, powerItem, daemonItem] {
+        for item in [modeItem, safeguardItem, powerItem, daemonItem] {
             item.isEnabled = false
             menu.addItem(item)
         }
@@ -135,6 +139,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.refreshSoon()
         }
 
+        safeguardAlert.start()
+        notify_register_dispatch("\(notifyPrefix).safeguard", &safeguardToken, .main) { [weak self] _ in
+            self?.refreshSoon()
+        }
+
         let context = Unmanaged.passUnretained(self).toOpaque()
         if let source = IOPSNotificationCreateRunLoopSource({ context in
             guard let context else { return }
@@ -144,14 +153,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
         // 合盖要尽快反应，单独每秒看一次盖子；只读一个系统属性，开销可以忽略。
-        // 必须用 .common：默认模式的定时器在菜单打开或弹窗时会停，那时合盖就不会锁屏。
-        let lidTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+        lidTimer = ScreenLock.everySecond { [weak self] in
             let modeOn = rootDomainFlag("SleepDisabled"), lidClosed = rootDomainFlag("AppleClamshellState")
             self?.screenLock.tick(modeOn: modeOn, lidClosed: lidClosed)
             self?.lidScreen.tick(modeOn: modeOn, lidClosed: lidClosed)
         }
-        RunLoop.main.add(lidTimer, forMode: .common)
-        self.lidTimer = lidTimer
         // 上次如果没来得及恢复亮度（比如被强制结束），启动时补上。
         if !rootDomainFlag("AppleClamshellState") { lidScreen.restore() }
         // 安装器升级时会用信号结束这个进程，退出前先把亮度还回去。
@@ -206,7 +212,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var rawMode: UInt64 = 0
         notify_get_state(stateToken, &rawMode)
 
-        let symbol = !running ? "exclamationmark.triangle" : (enabled ? "macmini.fill" : "laptopcomputer")
+        var rawSafeguard: UInt64 = 0
+        notify_get_state(safeguardToken, &rawSafeguard)
+        let safeguard = running ? Safeguard(rawValue: rawSafeguard) ?? .none : .none
+        safeguardAlert.update(safeguard)
+        safeguardItem.isHidden = safeguard == .none
+        safeguardItem.title = SafeguardAlert.title(safeguard)
+
+        let symbol: String
+        if !running {
+            symbol = "exclamationmark.triangle"
+        } else {
+            switch safeguard {
+            case .none: symbol = enabled ? "macmini.fill" : "laptopcomputer"
+            case .hot, .heatCutoff: symbol = "thermometer"
+            case .batteryCutoff: symbol = "battery.25"
+            }
+        }
         let name = L("Mac mini 模式", "Mac mini Mode")
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: name)
         image?.isTemplate = true

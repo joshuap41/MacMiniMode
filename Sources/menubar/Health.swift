@@ -48,11 +48,16 @@ enum Health {
                           detail: L("重新安装一次即可恢复。", "Reinstalling the app will bring it back.")))
 
         let awake = rootDomainFlag("SleepDisabled")
-        checks.append(awake
-            ? HealthCheck(level: .ok, title: L("Mac mini 模式已开启", "Mac mini Mode is on"),
-                          detail: L("现在合上盖子，电脑会继续运行。", "Close the lid now and the Mac keeps running."))
-            : HealthCheck(level: .info, title: L("Mac mini 模式当前关闭", "Mac mini Mode is currently off"),
-                          detail: L("没插电，或设定为「始终关闭」。现在合盖会正常睡眠。", "On battery, or set to Always Off. Closing the lid will sleep as usual.")))
+        let safeguard = running ? Safeguard(rawValue: notifyState("com.macminimode.safeguard")) ?? .none : .none
+        if safeguard == .batteryCutoff || safeguard == .heatCutoff {
+            checks.append(HealthCheck(level: .warn, title: SafeguardAlert.title(safeguard), detail: SafeguardAlert.detail(safeguard)))
+        } else {
+            checks.append(awake
+                ? HealthCheck(level: .ok, title: L("Mac mini 模式已开启", "Mac mini Mode is on"),
+                              detail: L("现在合上盖子，电脑会继续运行。", "Close the lid now and the Mac keeps running."))
+                : HealthCheck(level: .info, title: L("Mac mini 模式当前关闭", "Mac mini Mode is currently off"),
+                              detail: L("没插电，或设定为「始终关闭」。现在合盖会正常睡眠。", "On battery, or set to Always Off. Closing the lid will sleep as usual.")))
+        }
 
         let overrides = notifyState("com.macminimode.overrides")
         checks.append(overrides == 0
